@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# herdr-spacionizer: tmux-sessionizer, but for herdr workspaces.
+# Pick a directory (zoxide frecency first, then your search paths) and focus
+# the herdr workspace labelled after it, or create one rooted there.
+# Outside herdr it starts the server if needed, then attaches to the workspace.
+# If starting the server restores herdr's last session, it asks whether to keep
+# those workspaces (restore) or start with only the picked one (clean).
+#
+# Usage:
+#   herdr-spacionizer         # pick with fzf
+#   herdr-spacionizer <dir>   # jump straight to <dir>
+#
+# Requires: herdr, fzf 0.36+, jq. Optional: zoxide (frecency ranking), lsd (preview).
+#
+# ---------------------------------------------------------------------------
+# Search paths
+# ---------------------------------------------------------------------------
+# ${XDG_CONFIG_HOME:-~/.config}/herdr-spacionizer/search-paths, one directory
+# per line. The picker lists the directories inside each one, hidden ones
+# included (.git skipped). Add :N to look N levels deep instead of 1. Lines starting with #
+# are comments. Without the file it searches ~/projects and ~.
+# Start from the example in this repo:
+#
+#   mkdir -p ~/.config/herdr-spacionizer
+#   cp search-paths.example ~/.config/herdr-spacionizer/search-paths
+#
+# ---------------------------------------------------------------------------
+# Wiring it up
+# ---------------------------------------------------------------------------
+# 1. Put it on your PATH (herdr runs popup commands via /bin/sh, so it must
+#    be on the PATH the herdr server sees):
+#
+#      ln -s "$PWD/herdr-spacionizer" ~/.local/bin/herdr-spacionizer
+#
+# 2. herdr (~/.config/herdr/config.toml): ctrl+f opens it in a popup, then run
+#    `herdr server reload-config`. Use key = "prefix+f" if you'd rather keep
+#    ctrl+f for the programs inside your panes.
+#
+#      [[keys.command]]
+#      key = "ctrl+f"
+#      type = "popup"
+#      command = "herdr-spacionizer"
+#      width = "80%"
+#      height = "80%"
+#
+# 3. Your shell (zsh shown, ~/.zshrc): ctrl+f in a plain terminal picks a dir and attaches herdr
+#    there. Inside herdr the popup binding above catches ctrl+f first.
+#
+#      bindkey -s '^f' 'herdr-spacionizer\n'
+#
+# 4. Neovim (init.lua): <C-f> opens it in a floating terminal. Inside herdr
+#    the popup binding catches ctrl+f first; outside herdr it sets up the
+#    workspace without attaching (attaching would nest herdr inside nvim).
+#
+#      vim.keymap.set('n', '<C-f>', function()
+#        local buf = vim.api.nvim_create_buf(false, true)
+#        local w, h = math.floor(vim.o.columns * 0.8), math.floor(vim.o.lines * 0.8)
+#        vim.api.nvim_open_win(buf, true, {
+#          relative = 'editor', width = w, height = h, style = 'minimal', border = 'rounded',
+#          row = math.floor((vim.o.lines - h) / 2), col = math.floor((vim.o.columns - w) / 2),
+#        })
+#        vim.fn.jobstart({ 'herdr-spacionizer' }, {
+#          term = true,
+#          on_exit = function()
+#            if vim.api.nvim_buf_is_valid(buf) then vim.api.nvim_buf_delete(buf, { force = true }) end
+#          end,
+#        })
+#        vim.cmd.startinsert()
+#      end)
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+# panes get HERDR_ENV; herdr popups (keys.command) only get HERDR_BIN_PATH and friends
+in_herdr() { [[ -n ${HERDR_ENV:-}${HERDR_BIN_PATH:-} ]]; }
+
+config=${XDG_CONFIG_HOME:-$HOME/.config}/herdr-spacionizer/search-paths
+
+# one "dir[:depth]" per line; skip blanks and # comments
+read_search_paths() {
+  local line
+  if [[ -f $config ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      [[ -z $line || $line == '#'* ]] && continue
+      echo "$line"
+    done <"$config"
+  fi
+}
+
+list_dirs() {
+  local entry dir depth found=0
+  while IFS= read -r entry; do
+    found=1
+    depth=1
+    if [[ $entry =~ ^(.+):([0-9]+)$ ]]; then
+      entry=${BASH_REMATCH[1]}
+      depth=${BASH_REMATCH[2]}
+    fi
+    dir=${entry/#\~/$HOME}
+    find "$dir" -mindepth 1 -maxdepth "$depth" -name .git -prune -o -type d -print 2>/dev/null || true
+  done < <(read_search_paths)
+
+  if (( ! found )); then
+    find ~/projects ~ -mindepth 1 -maxdepth 1 -name .git -prune -o -type d -print 2>/dev/null || true
+  fi
+}
+
+if [[ $# -eq 1 ]]; then
+  selected=$1
+else
+  selected=$(
+    { zoxide query --list 2>/dev/null || true
+      list_dirs
+    } | awk '!seen[$0]++' |
+      fzf --reverse --scheme=path --prompt='workspace> ' \
+          --preview='lsd -1 --color=always {} 2>/dev/null || ls -1 {}'
+  ) || exit 0
+fi
+
+[[ -z $selected ]] && exit 0
+selected=$(cd "$selected" && pwd)
+name=$(basename "$selected")
+
+# rank it in zoxide even though we never cd here
+zoxide add "$selected" 2>/dev/null || true
+
+# outside herdr with no server running: start one detached, the same way `herdr` does
+cold_start=0
+if ! in_herdr && ! herdr api snapshot >/dev/null 2>&1; then
+  cold_start=1
+  nohup herdr server </dev/null >/dev/null 2>&1 &
+  started=0
+  for _ in {1..100}; do
+    if herdr api snapshot >/dev/null 2>&1; then
+      started=1
+      break
+    fi
+    sleep 0.1
+  done
+  if (( ! started )); then
+    echo "herdr-spacionizer: herdr server didn't start within 10s" >&2
+    exit 1
+  fi
+fi
+
+# existing workspace = the one labelled after the dir (tmux-sessionizer matches session names the same way)
+id=$(herdr api snapshot | jq -r --arg name "$name" '
+  first(.result.snapshot.workspaces[] | select(.label == $name) | .workspace_id) // empty')
+
+# a fresh server restores herdr's last saved session: ask whether to keep it and add the
+# picked workspace (restore), or start with only the picked one like tmux-sessionizer (clean).
+# Esc keeps the restored workspaces, so nothing is closed by accident.
+clean=0
+if (( cold_start )); then
+  others=$(herdr api snapshot | jq -c --arg keep "$id" '
+    [.result.snapshot.workspaces[] | select(.workspace_id != $keep)]')
+  if [[ $others != '[]' ]]; then
+    labels=$(jq -r 'map(.label // .workspace_id) | join(", ")' <<<"$others")
+    choice=$(printf '%s\n' "clean: just $name" "restore: $labels + $name" |
+      fzf --height=~40% --reverse --no-sort --prompt='start> ' \
+          --header='herdr restored your last session') || true
+    [[ $choice == clean:* ]] && clean=1
+  fi
+fi
+
+if [[ -n $id ]]; then
+  herdr workspace focus "$id" >/dev/null
+else
+  id=$(herdr workspace create --cwd "$selected" --label "$name" --focus | jq -r '.result.workspace.workspace_id')
+fi
+
+# close only after the picked workspace exists: herdr opens a fresh one whenever the last workspace closes
+if (( clean )); then
+  jq -r '.[].workspace_id' <<<"$others" | while IFS= read -r ws; do
+    herdr workspace close "$ws" >/dev/null 2>&1 || true
+  done
+fi
+
+# outside herdr: attach, landing on the workspace we just focused
+# (but not from an nvim terminal, which would nest herdr inside the editor)
+if ! in_herdr; then
+  if [[ -t 0 && -t 1 && -z ${NVIM:-} ]]; then
+    exec herdr
+  fi
+  echo "workspace '$name' ready; run 'herdr' to attach"
+fi

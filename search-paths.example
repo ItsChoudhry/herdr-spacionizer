@@ -1,0 +1,9 @@
+# herdr-spacionizer search paths
+# Copy to ~/.config/herdr-spacionizer/search-paths and edit.
+#
+# One directory per line; the picker lists the directories inside each one
+# (hidden ones included, .git skipped). Add :N to look N levels deep instead of 1, e.g.
+# ~/work:2 lists ~/work/* and ~/work/*/*. Lines starting with # are comments.
+
+~/projects
+~
