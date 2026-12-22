@@ -34,9 +34,10 @@ eval "$(zoxide init zsh)"
 
 ### 1. Put it on your PATH
 
-From the repo directory, link the script into a directory on your `PATH`. herdr runs popup commands through `/bin/sh`, so it must be on the `PATH` the herdr server sees:
+From the repo directory, make the script executable and link it into a directory on your `PATH`. herdr runs popup commands through `/bin/sh`, so it must be on the `PATH` the herdr server sees:
 
 ```sh
+chmod +x herdr-spacionizer
 mkdir -p ~/.local/bin
 ln -s "$PWD/herdr-spacionizer" ~/.local/bin/herdr-spacionizer
 ```
